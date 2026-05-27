@@ -1,0 +1,39 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model CallRecord {
+  id                    String    @id @default(uuid())
+  eventId               String    @unique
+  callSid               String
+  fromNumber            String
+  toNumber              String
+  direction             String
+  callStatus            String
+  durationSeconds       Int?
+  startedAt             DateTime?
+  endedAt               DateTime?
+  transcript            String?
+  summary               String?
+  smsNotificationStatus SmsStatus @default(PENDING)
+  smsNotificationSid    String?
+  rawPayload            Json?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([callSid])
+  @@index([createdAt])
+}
+
+enum SmsStatus {
+  PENDING
+  QUEUED
+  SENT
+  FAILED
+  SKIPPED
+}

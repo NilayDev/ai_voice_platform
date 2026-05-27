@@ -1,0 +1,568 @@
+openapi: 3.0.3
+info:
+  title: AI Voice Platform MVP API
+  version: 1.0.0
+  description: |
+    OpenAPI specification for the AI Voice Platform MVP backend.
+
+    This API ingests Twilio-style inbound call webhooks, stores idempotent call records,
+    generates summaries, and triggers asynchronous SMS notifications.
+servers:
+  - url: http://localhost:3000
+    description: Local development
+tags:
+  - name: Health
+    description: Liveness and readiness probes
+  - name: Webhooks
+    description: Inbound webhook ingestion endpoints
+  - name: Calls
+    description: Call record query endpoints
+paths:
+  /health:
+    get:
+      tags: [Health]
+      summary: Liveness probe
+      description: Returns service liveness status.
+      operationId: getHealth
+      responses:
+        '200':
+          description: Service is alive
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthOk'
+              examples:
+                default:
+                  value:
+                    status: ok
+
+  /health/ready:
+    get:
+      tags: [Health]
+      summary: Readiness probe
+      description: Checks if application dependencies (database) are ready.
+      operationId: getReadiness
+      responses:
+        '200':
+          description: Service is ready
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessReady'
+              examples:
+                default:
+                  value:
+                    status: ready
+                    database: up
+        '503':
+          description: Service not ready due to database connectivity issue
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessNotReady'
+              examples:
+                default:
+                  value:
+                    status: not_ready
+                    database: down
+
+  /webhooks/inbound-call:
+    post:
+      tags: [Webhooks]
+      summary: Ingest inbound call webhook
+      description: |
+        Ingests a Twilio-style inbound call payload.
+
+        Idempotency behavior:
+        - `Idempotency-Key` header takes priority when present.
+        - Falls back to `eventId` from request body.
+        - Returns `201` for first-time processing.
+        - Returns `200` for duplicate replay of same event key.
+      operationId: postInboundCallWebhook
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/TwilioSignature'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InboundCallRequest'
+            examples:
+              completedCall:
+                summary: Typical completed inbound call
+                value:
+                  eventId: evt_01HZYXK9Q2W3E4R5T6Y7U8V9W
+                  callSid: CAbd5f7b0310cba7c4f967d352e4c28f12
+                  from: "+15551234567"
+                  to: "+15559876543"
+                  direction: inbound
+                  status: completed
+                  durationSeconds: 42
+                  startedAt: "2026-05-27T10:00:00.000Z"
+                  endedAt: "2026-05-27T10:00:42.000Z"
+                  transcript: Customer asked about billing and invoice breakdown.
+              missedCall:
+                summary: Inbound call without transcript
+                value:
+                  eventId: evt_01HZYXK9Q2W3E4R5T6Y7U8AAA
+                  callSid: CA95c809e13c9f8458173070f6ed632f4f
+                  from: "+15553334444"
+                  to: "+15559876543"
+                  direction: inbound
+                  status: no-answer
+      responses:
+        '201':
+          description: New inbound call accepted and processed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CallRecordResponse'
+              examples:
+                created:
+                  value:
+                    id: 9f03efb5-5978-4ef0-af6e-53af8f55d44f
+                    eventId: evt_01HZYXK9Q2W3E4R5T6Y7U8V9W
+                    callSid: CAbd5f7b0310cba7c4f967d352e4c28f12
+                    status: processed
+                    summary: 'Caller +15551234567 completed a 42s inbound call to +15559876543 (status: completed). The caller discussed: "Customer asked about billing and invoice breakdown.".'
+                    smsNotificationStatus: queued
+                    createdAt: "2026-05-27T10:00:43.322Z"
+                    updatedAt: "2026-05-27T10:00:43.889Z"
+        '200':
+          description: Duplicate replay detected; existing processed record returned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CallRecordResponse'
+              examples:
+                replay:
+                  value:
+                    id: 9f03efb5-5978-4ef0-af6e-53af8f55d44f
+                    eventId: evt_01HZYXK9Q2W3E4R5T6Y7U8V9W
+                    callSid: CAbd5f7b0310cba7c4f967d352e4c28f12
+                    status: processed
+                    summary: 'Caller +15551234567 completed a 42s inbound call to +15559876543 (status: completed). The caller discussed: "Customer asked about billing and invoice breakdown.".'
+                    smsNotificationStatus: sent
+                    createdAt: "2026-05-27T10:00:43.322Z"
+                    updatedAt: "2026-05-27T10:01:02.111Z"
+        '400':
+          description: Request validation failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationErrorResponse'
+              examples:
+                invalidBody:
+                  value:
+                    error: Validation failed
+                    details:
+                      formErrors: []
+                      fieldErrors:
+                        eventId:
+                          - String must contain at least 1 character(s)
+                        direction:
+                          - Invalid enum value. Expected 'inbound' | 'outbound'
+        '403':
+          description: Twilio signature validation failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                missingSignature:
+                  value:
+                    error: Missing X-Twilio-Signature header
+                invalidSignature:
+                  value:
+                    error: Invalid Twilio webhook signature
+        '429':
+          description: Webhook rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                tooManyRequests:
+                  value:
+                    error: Too many webhook requests
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /calls:
+    get:
+      tags: [Calls]
+      summary: List call records
+      description: |
+        Returns call records ordered by `createdAt` descending.
+
+        Cursor pagination:
+        - Use the previous response's `pagination.nextCursor` as `cursor`.
+        - `cursor` is interpreted as an ISO datetime and filters records where `createdAt < cursor`.
+      operationId: listCalls
+      parameters:
+        - $ref: '#/components/parameters/XRequestId'
+        - name: limit
+          in: query
+          required: false
+          description: Page size (minimum 1, maximum 100).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+          example: 20
+        - name: cursor
+          in: query
+          required: false
+          description: ISO timestamp from previous page (`pagination.nextCursor`).
+          schema:
+            type: string
+            format: date-time
+          example: "2026-05-27T10:00:43.322Z"
+        - name: callSid
+          in: query
+          required: false
+          description: Optional exact filter by call SID.
+          schema:
+            type: string
+          example: CAbd5f7b0310cba7c4f967d352e4c28f12
+      responses:
+        '200':
+          description: Paginated call list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListCallsResponse'
+              examples:
+                withNextCursor:
+                  value:
+                    data:
+                      - id: 7d2195dd-16f8-43aa-b111-d63d0c75863d
+                        eventId: evt_01HZYXK9Q2W3E4R5T6Y7U8V9W
+                        callSid: CAbd5f7b0310cba7c4f967d352e4c28f12
+                        status: processed
+                        summary: 'Caller +15551234567 completed a 42s inbound call to +15559876543 (status: completed). The caller discussed: "Customer asked about billing and invoice breakdown.".'
+                        smsNotificationStatus: queued
+                        createdAt: "2026-05-27T10:00:43.322Z"
+                        updatedAt: "2026-05-27T10:00:43.889Z"
+                    pagination:
+                      nextCursor: "2026-05-27T09:59:09.600Z"
+                      limit: 20
+                lastPage:
+                  value:
+                    data: []
+                    pagination:
+                      nextCursor: null
+                      limit: 20
+        '400':
+          description: Query validation failed (invalid `limit` or `cursor`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationErrorResponse'
+              examples:
+                invalidCursor:
+                  value:
+                    error: Validation failed
+                    details:
+                      formErrors: []
+                      fieldErrors:
+                        cursor:
+                          - Invalid datetime
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /calls/{id}:
+    get:
+      tags: [Calls]
+      summary: Get call record by ID
+      operationId: getCallById
+      parameters:
+        - $ref: '#/components/parameters/XRequestId'
+        - name: id
+          in: path
+          required: true
+          description: Call record UUID.
+          schema:
+            type: string
+            format: uuid
+          example: 9f03efb5-5978-4ef0-af6e-53af8f55d44f
+      responses:
+        '200':
+          description: Call record found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CallRecordResponse'
+              examples:
+                found:
+                  value:
+                    id: 9f03efb5-5978-4ef0-af6e-53af8f55d44f
+                    eventId: evt_01HZYXK9Q2W3E4R5T6Y7U8V9W
+                    callSid: CAbd5f7b0310cba7c4f967d352e4c28f12
+                    status: processed
+                    summary: 'Caller +15551234567 completed a 42s inbound call to +15559876543 (status: completed). The caller discussed: "Customer asked about billing and invoice breakdown.".'
+                    smsNotificationStatus: failed
+                    createdAt: "2026-05-27T10:00:43.322Z"
+                    updatedAt: "2026-05-27T10:02:14.281Z"
+        '400':
+          description: Invalid UUID format
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationErrorResponse'
+              examples:
+                badId:
+                  value:
+                    error: Validation failed
+                    details:
+                      formErrors: []
+                      fieldErrors:
+                        id:
+                          - Invalid uuid
+        '404':
+          description: Call record not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                notFound:
+                  value:
+                    error: Call record not found
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+components:
+  parameters:
+    XRequestId:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: Optional request correlation identifier. If omitted, server generates one.
+      schema:
+        type: string
+      example: req_1748345156220_7xap3nv
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        Optional idempotency key for webhook replay protection.
+        When provided and non-empty, it overrides `eventId` in body.
+      schema:
+        type: string
+        minLength: 1
+      example: evt_01HZYXK9Q2W3E4R5T6Y7U8V9W
+    TwilioSignature:
+      name: X-Twilio-Signature
+      in: header
+      required: false
+      description: |
+        Required when Twilio signature validation is enabled and `TWILIO_AUTH_TOKEN` is configured.
+        Can be omitted only when `SKIP_TWILIO_SIGNATURE=true` or auth token is not configured.
+      schema:
+        type: string
+      example: zfA6f8VM7gX9M8W2X5mA5l0Kc3Q=
+
+  responses:
+    InternalServerError:
+      description: Unhandled server-side error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/InternalServerErrorResponse'
+          examples:
+            default:
+              value:
+                error: Internal server error
+
+  schemas:
+    InboundCallRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - eventId
+        - callSid
+        - from
+        - to
+        - direction
+        - status
+      properties:
+        eventId:
+          type: string
+          minLength: 1
+          description: Source event identifier (used for idempotency if header not present).
+        callSid:
+          type: string
+          minLength: 1
+          description: Twilio call SID or compatible provider call identifier.
+        from:
+          type: string
+          minLength: 1
+          description: Caller phone number in E.164 format.
+          example: "+15551234567"
+        to:
+          type: string
+          minLength: 1
+          description: Destination phone number in E.164 format.
+          example: "+15559876543"
+        direction:
+          type: string
+          enum: [inbound, outbound]
+          description: Direction of the call.
+        status:
+          type: string
+          minLength: 1
+          description: Provider call status (for example `completed`, `no-answer`, `busy`).
+        durationSeconds:
+          type: integer
+          minimum: 0
+          description: Call duration in seconds, if available.
+        startedAt:
+          type: string
+          format: date-time
+          description: UTC ISO timestamp when call started.
+        endedAt:
+          type: string
+          format: date-time
+          description: UTC ISO timestamp when call ended.
+        transcript:
+          type: string
+          description: Optional transcript text used to generate the summary.
+
+    CallRecordResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - eventId
+        - callSid
+        - status
+        - summary
+        - smsNotificationStatus
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        eventId:
+          type: string
+        callSid:
+          type: string
+        status:
+          type: string
+          description: Logical processing status from API.
+          example: processed
+        summary:
+          type: string
+          nullable: true
+          description: Generated call summary text.
+        smsNotificationStatus:
+          type: string
+          description: SMS notification state in lowercase.
+          enum: [pending, queued, sent, failed, skipped]
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    ListCallsResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - data
+        - pagination
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/CallRecordResponse'
+        pagination:
+          type: object
+          additionalProperties: false
+          required:
+            - nextCursor
+            - limit
+          properties:
+            nextCursor:
+              type: string
+              format: date-time
+              nullable: true
+            limit:
+              type: integer
+              minimum: 1
+              maximum: 100
+
+    HealthOk:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+
+    ReadinessReady:
+      type: object
+      additionalProperties: false
+      required: [status, database]
+      properties:
+        status:
+          type: string
+          enum: [ready]
+        database:
+          type: string
+          enum: [up]
+
+    ReadinessNotReady:
+      type: object
+      additionalProperties: false
+      required: [status, database]
+      properties:
+        status:
+          type: string
+          enum: [not_ready]
+        database:
+          type: string
+          enum: [down]
+
+    ErrorResponse:
+      type: object
+      additionalProperties: true
+      required: [error]
+      properties:
+        error:
+          type: string
+        details:
+          description: Optional structured details for application errors.
+
+    ValidationErrorResponse:
+      type: object
+      additionalProperties: true
+      required: [error, details]
+      properties:
+        error:
+          type: string
+          example: Validation failed
+        details:
+          type: object
+          additionalProperties: true
+          description: Zod `flatten()` structure with `formErrors` and `fieldErrors`.
+
+    InternalServerErrorResponse:
+      type: object
+      additionalProperties: true
+      required: [error]
+      properties:
+        error:
+          type: string
+          example: Internal server error
+        stack:
+          type: string
+          description: Present in non-production environments.
